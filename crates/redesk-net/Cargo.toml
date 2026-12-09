@@ -7,6 +7,8 @@ authors.workspace = true
 [dependencies]
 redesk-core = { path = "../redesk-core" }
 redesk-platform = { path = "../redesk-platform" }
+redesk-storage = { path = "../redesk-storage" }
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 local-ip-address.workspace = true
