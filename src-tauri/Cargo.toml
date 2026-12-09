@@ -17,10 +17,13 @@ redesk-platform = { path = "../crates/redesk-platform" }
 redesk-storage = { path = "../crates/redesk-storage" }
 redesk-net = { path = "../crates/redesk-net" }
 redesk-capture = { path = "../crates/redesk-capture" }
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
