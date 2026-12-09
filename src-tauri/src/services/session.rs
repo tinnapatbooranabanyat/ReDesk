@@ -113,10 +113,13 @@ impl NetworkCoordinator {
         let public_ep = query_stun_on_socket(
             &std_sock,
             &settings.stun_servers,
-            Duration::from_millis(1200),
+            Duration::from_millis(500),
         )
         .ok();
-        let node = Arc::new(QuicNode::bind_with_socket(std_sock).expect("start QUIC endpoint"));
+        let node = Arc::new(
+            tauri::async_runtime::block_on(async { QuicNode::bind_with_socket(std_sock) })
+                .expect("start QUIC endpoint"),
+        );
         let bound_port = node.local_addr.port();
         let _ = vault.set_identity_port(bound_port);
 
