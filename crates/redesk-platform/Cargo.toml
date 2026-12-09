@@ -1,0 +1,12 @@
+[package]
+name = "redesk-platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+redesk-core = { path = "../redesk-core" }
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+windows.workspace = true

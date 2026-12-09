@@ -1,0 +1,26 @@
+[package]
+name = "redesk"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+name = "redesk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+redesk-core = { path = "../crates/redesk-core" }
+redesk-platform = { path = "../crates/redesk-platform" }
+redesk-storage = { path = "../crates/redesk-storage" }
+redesk-net = { path = "../crates/redesk-net" }
+redesk-capture = { path = "../crates/redesk-capture" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

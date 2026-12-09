@@ -1,0 +1,25 @@
+[package]
+name = "redesk-net"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+redesk-core = { path = "../redesk-core" }
+redesk-platform = { path = "../redesk-platform" }
+blake3.workspace = true
+chrono.workspace = true
+local-ip-address.workspace = true
+mdns-sd.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webrtc-util.workspace = true
