@@ -250,4 +250,10 @@ export const redeskApi = {
       handler(e.payload),
     );
   },
+  onRemoteCursorShape: async (
+    handler: (cursor: string) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string>("remote-cursor-shape", (e) => handler(e.payload));
+  },
 };

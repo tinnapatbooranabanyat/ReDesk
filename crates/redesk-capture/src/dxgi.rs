@@ -44,6 +44,7 @@ pub struct DxgiDuplicator {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
+    bgra_scratch: Vec<u8>,
     width: u32,
     height: u32,
     monitor_index: u32,
@@ -94,6 +95,7 @@ impl DxgiDuplicator {
                 context,
                 duplication,
                 staging: None,
+                bgra_scratch: Vec::new(),
                 width,
                 height,
                 monitor_index,
@@ -140,7 +142,7 @@ impl DxgiDuplicator {
                 return Ok(CaptureOutcome::Unchanged);
             }
 
-            let mut dirty_rects = self.collect_dirty_rects(&frame_info);
+            let dirty_rects = self.collect_dirty_rects(&frame_info);
             let Some(res) = resource else {
                 drop(guard);
                 return Ok(CaptureOutcome::Unchanged);
@@ -166,31 +168,28 @@ impl DxgiDuplicator {
             let row_pitch = mapped.RowPitch as usize;
             let src_ptr = mapped.pData as *const u8;
 
-            let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
+            let needed = (src_w * src_h * 4) as usize;
+            if self.bgra_scratch.len() != needed {
+                self.bgra_scratch.resize(needed, 0);
+            }
             for y in 0..src_h as usize {
                 let row_src = std::slice::from_raw_parts(src_ptr.add(y * row_pitch), (src_w * 4) as usize);
                 let row_dst_start = y * (src_w as usize) * 4;
-                bgra[row_dst_start..row_dst_start + (src_w as usize) * 4].copy_from_slice(row_src);
+                self.bgra_scratch[row_dst_start..row_dst_start + (src_w as usize) * 4]
+                    .copy_from_slice(row_src);
             }
 
             self.context.Unmap(staging, 0);
             drop(guard);
 
-            if dirty_rects.is_empty() {
-                dirty_rects.push(DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: src_w as i32,
-                    height: src_h as i32,
-                });
-            }
+            let coalesced = coalesce_dirty_rects(dirty_rects, src_w, src_h);
 
             let (out_w, out_h, out_buf, out_rects) = if scale == ResolutionScale::Scale100 {
-                (src_w, src_h, bgra, dirty_rects)
+                (src_w, src_h, self.bgra_scratch.clone(), coalesced)
             } else {
                 let (tw, th) = scale.scale_dimensions(src_w, src_h);
-                let scaled = downscale_bgra_nearest(&bgra, src_w, src_h, tw, th);
-                let scaled_rects = dirty_rects
+                let scaled = downscale_bgra_nearest(&self.bgra_scratch, src_w, src_h, tw, th);
+                let scaled_rects = coalesced
                     .into_iter()
                     .map(|r| scale_dirty_rect(r, src_w, src_h, tw, th))
                     .collect();
@@ -304,6 +303,58 @@ impl Drop for FrameReleaseGuard {
         unsafe {
             let _ = self.0.ReleaseFrame();
         }
+    }
+}
+
+fn coalesce_dirty_rects(rects: Vec<DirtyRect>, frame_w: u32, frame_h: u32) -> Vec<DirtyRect> {
+    if rects.is_empty() {
+        return vec![DirtyRect {
+            x: 0,
+            y: 0,
+            width: frame_w as i32,
+            height: frame_h as i32,
+        }];
+    }
+    let total_px = (frame_w as i64) * (frame_h as i64);
+    let mut dirty_px = 0i64;
+    let mut min_x = frame_w as i32;
+    let mut min_y = frame_h as i32;
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+
+    for r in &rects {
+        let x1 = r.x.clamp(0, frame_w as i32);
+        let y1 = r.y.clamp(0, frame_h as i32);
+        let x2 = (r.x + r.width).clamp(x1, frame_w as i32);
+        let y2 = (r.y + r.height).clamp(y1, frame_h as i32);
+        if x2 > x1 && y2 > y1 {
+            dirty_px += (x2 - x1) as i64 * (y2 - y1) as i64;
+            min_x = min_x.min(x1);
+            min_y = min_y.min(y1);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
+        }
+    }
+
+    if max_x <= min_x || max_y <= min_y {
+        return vec![DirtyRect {
+            x: 0,
+            y: 0,
+            width: frame_w as i32,
+            height: frame_h as i32,
+        }];
+    }
+
+    // Coalesce many fragmented dirty rects or large-screen updates into one bounding tile
+    if rects.len() > 8 || dirty_px * 100 > total_px * 55 {
+        vec![DirtyRect {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        }]
+    } else {
+        rects
     }
 }
 

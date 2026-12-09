@@ -22,6 +22,59 @@ interface ParsedVideoHeader {
   codec: string;
 }
 
+async function drawJpegTiles(
+  ctx: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  header: ParsedVideoHeader,
+  payload: Uint8Array,
+) {
+  if (canvas.width !== header.width || canvas.height !== header.height) {
+    canvas.width = header.width;
+    canvas.height = header.height;
+  }
+  const view = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    payload.byteLength,
+  );
+  const tileCount = view.getUint16(4, true);
+  let offset = 6;
+  const jobs: Promise<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    bitmap: ImageBitmap;
+  } | null>[] = [];
+
+  for (let i = 0; i < tileCount && offset + 12 <= payload.length; i++) {
+    const x = view.getUint16(offset, true);
+    const y = view.getUint16(offset + 2, true);
+    const w = view.getUint16(offset + 4, true);
+    const h = view.getUint16(offset + 6, true);
+    const jpgLen = view.getUint32(offset + 8, true);
+    offset += 12;
+    if (offset + jpgLen > payload.length || w === 0 || h === 0 || jpgLen === 0) {
+      break;
+    }
+    const slice = new Uint8Array(payload.subarray(offset, offset + jpgLen));
+    offset += jpgLen;
+    const blob = new Blob([slice], { type: "image/jpeg" });
+    jobs.push(
+      createImageBitmap(blob)
+        .then((bitmap) => ({ x, y, w, h, bitmap }))
+        .catch(() => null),
+    );
+  }
+
+  const decoded = await Promise.all(jobs);
+  for (const tile of decoded) {
+    if (!tile) continue;
+    ctx.drawImage(tile.bitmap, tile.x, tile.y, tile.w, tile.h);
+    tile.bitmap.close();
+  }
+}
+
 function drawDirtyTiles(
   ctx: CanvasRenderingContext2D,
   canvas: HTMLCanvasElement,
@@ -75,6 +128,7 @@ export const SessionPage: React.FC<SessionPageProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [remoteCursor, setRemoteCursor] = useState<string>("default");
   const lastMoveSent = useRef(0);
 
   const canControl =
@@ -84,9 +138,20 @@ export const SessionPage: React.FC<SessionPageProps> = ({
   useEffect(() => {
     if (!session) return;
     setMonitors([session.monitor]);
+    setRemoteCursor("default");
     void redeskApi.listHostMonitors().then((list) => {
       if (list.length > 0) setMonitors(list);
     });
+
+    let unlistenCursor: (() => void) | null = null;
+    void redeskApi
+      .onRemoteCursorShape((cur) => setRemoteCursor(cur || "default"))
+      .then((fn) => {
+        unlistenCursor = fn;
+      });
+
+    let decodeChain = Promise.resolve();
+    const decoder = new TextDecoder();
 
     void redeskApi.subscribeVideoFrames((packet) => {
       if (packet.length < 4) return;
@@ -97,16 +162,34 @@ export const SessionPage: React.FC<SessionPageProps> = ({
       );
       const hdrLen = view.getUint32(0, true);
       if (4 + hdrLen > packet.length) return;
-      const hdrStr = new TextDecoder().decode(packet.subarray(4, 4 + hdrLen));
+      const hdrStr = decoder.decode(packet.subarray(4, 4 + hdrLen));
       const hdr = JSON.parse(hdrStr) as ParsedVideoHeader;
-      const payload = packet.subarray(4 + hdrLen);
+      const payload = new Uint8Array(packet.subarray(4 + hdrLen));
 
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext("2d");
-      if (canvas && ctx) {
-        drawDirtyTiles(ctx, canvas, hdr, payload);
+      if (!canvas || !ctx) return;
+
+      if (
+        payload.length >= 6 &&
+        payload[0] === 82 && // R
+        payload[1] === 68 && // D
+        payload[2] === 75 && // K
+        payload[3] === 74 // J
+      ) {
+        decodeChain = decodeChain.then(() =>
+          drawJpegTiles(ctx, canvas, hdr, payload),
+        );
+      } else {
+        decodeChain = decodeChain.then(() => {
+          drawDirtyTiles(ctx, canvas, hdr, payload);
+        });
       }
     });
+
+    return () => {
+      unlistenCursor?.();
+    };
   }, [session?.sessionId]);
 
   const sendNormalizedPointer = (clientX: number, clientY: number) => {
@@ -255,7 +338,8 @@ export const SessionPage: React.FC<SessionPageProps> = ({
             delta_y: Math.round(-e.deltaY),
           });
         }}
-        className="max-h-full max-w-full object-contain"
+        style={{ cursor: canControl ? remoteCursor : "default" }}
+        className="h-auto w-auto max-h-full max-w-full"
       />
     </div>
   );

@@ -1,5 +1,6 @@
-//! DXGI Desktop Duplication, Dirty Rects, Hardware H.264/HEVC encoding, Monitor Hz detection, and SendInput.
+//! DXGI Desktop Duplication, Dirty Rects, JPEG/HW encoding, Cursor sync, Monitor Hz detection, and SendInput.
 
+pub mod cursor;
 pub mod display;
 pub mod dxgi;
 pub mod encoder;

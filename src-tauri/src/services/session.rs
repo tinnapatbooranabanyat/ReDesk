@@ -28,7 +28,7 @@ use redesk_net::transport::{
 };
 use redesk_storage::vault::{StoredIdentity, Vault};
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,7 @@ pub struct ActiveViewerSession {
     pub telemetry: SessionTelemetryDto,
     pub conn: quinn::Connection,
     pub control_send: Arc<AsyncMutex<quinn::SendStream>>,
+    pub input_send: Arc<AsyncMutex<Option<quinn::SendStream>>>,
     pub history_id: String,
     pub cancel: CancellationToken,
 }
@@ -86,7 +87,7 @@ pub struct NetworkCoordinator {
     pub pairing_code: Mutex<String>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<HostApprovalOutcome>>>>,
     pub viewer_session: Arc<AsyncMutex<Option<ActiveViewerSession>>>,
-    pub video_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
+    pub video_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
     pub active_transfers: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
@@ -279,7 +280,7 @@ impl NetworkCoordinator {
         )
         .await;
 
-        let (mut ctrl_send, mut ctrl_recv, ctx, granted_tier) = match handshake_res {
+        let (ctrl_send, mut ctrl_recv, ctx, granted_tier) = match handshake_res {
             Ok(v) => v,
             Err(e) => {
                 info!("incoming peer ended during auth: {}", e);
@@ -312,7 +313,7 @@ impl NetworkCoordinator {
             });
         }
 
-        // 2. Remote Input uni-stream task (strictly checked against granted_tier)
+        // 2. Remote Input uni-stream task (persistent stream, strictly checked against granted_tier)
         let input_conn = conn.clone();
         let cancel_input = session_cancel.clone();
         let input_monitors = monitors.clone();
@@ -325,7 +326,13 @@ impl NetworkCoordinator {
                 ) else {
                     break;
                 };
-                if let Ok(ev) = recv_json_frame::<InputEvent>(&mut recv).await {
+                while !cancel_input.is_cancelled() {
+                    let Ok(ev) = tokio::select! (
+                        _ = cancel_input.cancelled() => break,
+                        res = recv_json_frame::<InputEvent>(&mut recv) => res,
+                    ) else {
+                        break;
+                    };
                     let q = quality_rx_input.borrow().clone();
                     let mon = input_monitors
                         .get(q.monitor_index as usize)
@@ -355,6 +362,41 @@ impl NetworkCoordinator {
             }
         });
 
+        let host_ctrl_send = Arc::new(AsyncMutex::new(ctrl_send));
+
+        // 3.5 Real-time Win32 cursor shape sync loop
+        if granted_tier.allows_view() {
+            let cursor_send = Arc::clone(&host_ctrl_send);
+            let cancel_cursor = session_cancel.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(25));
+                let mut last_cursor = String::new();
+                while !cancel_cursor.is_cancelled() {
+                    tokio::select! {
+                        _ = cancel_cursor.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let current = redesk_capture::cursor::detect_cursor_css_name();
+                            if current != last_cursor {
+                                last_cursor = current.to_string();
+                                let mut s = cursor_send.lock().await;
+                                if send_json_frame(
+                                    &mut s,
+                                    &ControlMessage::CursorShape {
+                                        cursor: last_cursor.clone(),
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // 4. Control bi-stream loop
         while !session_cancel.is_cancelled() {
             match recv_json_frame::<ControlMessage>(&mut ctrl_recv).await {
@@ -362,7 +404,8 @@ impl NetworkCoordinator {
                     let _ = quality_tx.send(quality);
                 }
                 Ok(ControlMessage::Ping { sent_ms }) => {
-                    let _ = send_json_frame(&mut ctrl_send, &ControlMessage::Pong { sent_ms }).await;
+                    let mut s = host_ctrl_send.lock().await;
+                    let _ = send_json_frame(&mut s, &ControlMessage::Pong { sent_ms }).await;
                 }
                 Ok(ControlMessage::Disconnect { .. }) | Err(_) => break,
                 Ok(_) => {}
@@ -480,17 +523,26 @@ impl NetworkCoordinator {
         };
 
         let ctrl_send_arc = Arc::new(AsyncMutex::new(ctrl_send));
+        let initial_input_send = match conn.open_uni().await {
+            Ok(s) => {
+                let _ = s.set_priority(PRIORITY_INPUT);
+                Some(s)
+            }
+            Err(_) => None,
+        };
+        let input_send_arc = Arc::new(AsyncMutex::new(initial_input_send));
         let cancel = CancellationToken::new();
 
         *self.viewer_session.lock().await = Some(ActiveViewerSession {
             telemetry: telemetry.clone(),
             conn: conn.clone(),
             control_send: Arc::clone(&ctrl_send_arc),
+            input_send: Arc::clone(&input_send_arc),
             history_id,
             cancel: cancel.clone(),
         });
 
-        // Video frame receiver task
+        // Video frame receiver task (reads persistent uni-stream continuously + Raw binary IPC)
         let video_conn = conn.clone();
         let video_chan = Arc::clone(&self.video_channel);
         let viewer_ref = Arc::clone(&self.viewer_session);
@@ -509,49 +561,51 @@ impl NetworkCoordinator {
                     break;
                 };
 
-                let mut len_buf = [0u8; 4];
-                if recv.read_exact(&mut len_buf).await.is_err() {
-                    continue;
-                }
-                let hdr_len = u32::from_be_bytes(len_buf) as usize;
-                if hdr_len > 65536 {
-                    continue;
-                }
-                let mut hdr_bytes = vec![0u8; hdr_len];
-                if recv.read_exact(&mut hdr_bytes).await.is_err() {
-                    continue;
-                }
-                let Ok(hdr) = serde_json::from_slice::<VideoFrameHeader>(&hdr_bytes) else {
-                    continue;
-                };
-                let mut payload = vec![0u8; hdr.payload_len as usize];
-                if recv.read_exact(&mut payload).await.is_err() {
-                    continue;
-                }
+                while !cancel_vid.is_cancelled() {
+                    let mut len_buf = [0u8; 4];
+                    if recv.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let hdr_len = u32::from_be_bytes(len_buf) as usize;
+                    if hdr_len > 65536 {
+                        break;
+                    }
+                    let mut hdr_bytes = vec![0u8; hdr_len];
+                    if recv.read_exact(&mut hdr_bytes).await.is_err() {
+                        break;
+                    }
+                    let Ok(hdr) = serde_json::from_slice::<VideoFrameHeader>(&hdr_bytes) else {
+                        break;
+                    };
+                    let mut payload = vec![0u8; hdr.payload_len as usize];
+                    if recv.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
 
-                frames_in_window += 1;
-                bytes_in_window += payload.len() as u64;
+                    frames_in_window += 1;
+                    bytes_in_window += payload.len() as u64;
 
-                if let Some(ch) = video_chan.lock().expect("chan lock").as_ref() {
-                    let mut packed = Vec::with_capacity(4 + hdr_bytes.len() + payload.len());
-                    packed.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
-                    packed.extend_from_slice(&hdr_bytes);
-                    packed.extend_from_slice(&payload);
-                    let _ = ch.send(packed);
-                }
+                    if let Some(ch) = video_chan.lock().expect("chan lock").as_ref() {
+                        let mut packed = Vec::with_capacity(4 + hdr_bytes.len() + payload.len());
+                        packed.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+                        packed.extend_from_slice(&hdr_bytes);
+                        packed.extend_from_slice(&payload);
+                        let _ = ch.send(InvokeResponseBody::Raw(packed));
+                    }
 
-                if window_start.elapsed() >= Duration::from_secs(1) {
-                    let elapsed_s = window_start.elapsed().as_secs_f64().max(0.1);
-                    let fps = (frames_in_window as f64 / elapsed_s).round() as u32;
-                    let kbps = ((bytes_in_window as f64 * 8.0) / elapsed_s / 1000.0).round() as u32;
-                    frames_in_window = 0;
-                    bytes_in_window = 0;
-                    window_start = Instant::now();
+                    if window_start.elapsed() >= Duration::from_secs(1) {
+                        let elapsed_s = window_start.elapsed().as_secs_f64().max(0.1);
+                        let fps = (frames_in_window as f64 / elapsed_s).round() as u32;
+                        let kbps = ((bytes_in_window as f64 * 8.0) / elapsed_s / 1000.0).round() as u32;
+                        frames_in_window = 0;
+                        bytes_in_window = 0;
+                        window_start = Instant::now();
 
-                    if let Some(active) = viewer_ref.lock().await.as_mut() {
-                        active.telemetry.actual_fps = fps;
-                        active.telemetry.bitrate_kbps = kbps;
-                        let _ = app_vid.emit("session-telemetry", active.telemetry.clone());
+                        if let Some(active) = viewer_ref.lock().await.as_mut() {
+                            active.telemetry.actual_fps = fps;
+                            active.telemetry.bitrate_kbps = kbps;
+                            let _ = app_vid.emit("session-telemetry", active.telemetry.clone());
+                        }
                     }
                 }
             }
@@ -583,6 +637,9 @@ impl NetworkCoordinator {
                                     active.telemetry.rtt_ms = rtt.max(1);
                                     let _ = app_ctrl.emit("session-telemetry", active.telemetry.clone());
                                 }
+                            }
+                            Ok(ControlMessage::CursorShape { cursor }) => {
+                                let _ = app_ctrl.emit("remote-cursor-shape", cursor);
                             }
                             Ok(ControlMessage::Disconnect { .. }) | Err(_) => break,
                             _ => {}
@@ -628,23 +685,37 @@ impl NetworkCoordinator {
     }
 
     pub async fn send_viewer_input(&self, input: InputEvent) -> Result<(), String> {
-        let guard = self.viewer_session.lock().await;
-        let active = guard
-            .as_ref()
-            .ok_or_else(|| "no active remote session".to_string())?;
-        if !active.telemetry.permission_tier.allows_input() {
-            return Err("input blocked by permission tier".to_string());
+        let (conn, input_send_arc) = {
+            let guard = self.viewer_session.lock().await;
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "no active remote session".to_string())?;
+            if !active.telemetry.permission_tier.allows_input() {
+                return Err("input blocked by permission tier".to_string());
+            }
+            (active.conn.clone(), Arc::clone(&active.input_send))
+        };
+
+        let mut stream_guard = input_send_arc.lock().await;
+        if stream_guard.is_none() {
+            let s = conn.open_uni().await.map_err(|e| e.to_string())?;
+            let _ = s.set_priority(PRIORITY_INPUT);
+            *stream_guard = Some(s);
         }
-        let mut send = active
-            .conn
-            .open_uni()
+
+        if let Some(send) = stream_guard.as_mut() {
+            if send_json_frame(send, &input).await.is_ok() {
+                return Ok(());
+            }
+        }
+
+        // Reopen persistent input stream once if reset
+        let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
+        let _ = s.set_priority(PRIORITY_INPUT);
+        send_json_frame(&mut s, &input)
             .await
             .map_err(|e| e.to_string())?;
-        let _ = send.set_priority(PRIORITY_INPUT);
-        send_json_frame(&mut send, &input)
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = send.finish();
+        *stream_guard = Some(s);
         Ok(())
     }
 
@@ -891,7 +962,7 @@ async fn run_host_video_stream(
             }
 
             if let Some(wait) = encoder.should_pace_wait() {
-                std::thread::sleep(wait.min(Duration::from_millis(16)));
+                std::thread::sleep(wait.min(Duration::from_millis(4)));
                 continue;
             }
 
@@ -901,7 +972,7 @@ async fn run_host_video_stream(
                 continue;
             };
 
-            match dup.acquire_frame(16, active_q.resolution_scale) {
+            match dup.acquire_frame(8, active_q.resolution_scale) {
                 Ok(CaptureOutcome::Unchanged) => continue,
                 Ok(CaptureOutcome::Frame(frame)) => {
                     let pkt = encoder.encode_frame(&frame);
@@ -917,34 +988,33 @@ async fn run_host_video_stream(
         }
     });
 
-    while !cancel.is_cancelled() {
-        let pkt = tokio::select! {
-            _ = cancel.cancelled() => break,
-            item = rx.recv() => match item {
-                Some(v) => v,
-                None => break,
-            }
-        };
-
-        let Ok(mut send) = conn.open_uni().await else {
-            break;
-        };
+    if let Ok(mut send) = conn.open_uni().await {
         let _ = send.set_priority(PRIORITY_VIDEO);
-        let Ok(hdr_bytes) = serde_json::to_vec(&pkt.0) else {
-            continue;
-        };
-        if send
-            .write_all(&(hdr_bytes.len() as u32).to_be_bytes())
-            .await
-            .is_err()
-        {
-            break;
-        }
-        if send.write_all(&hdr_bytes).await.is_err() {
-            break;
-        }
-        if send.write_all(&pkt.1).await.is_err() {
-            break;
+        while !cancel.is_cancelled() {
+            let pkt = tokio::select! {
+                _ = cancel.cancelled() => break,
+                item = rx.recv() => match item {
+                    Some(v) => v,
+                    None => break,
+                }
+            };
+
+            let Ok(hdr_bytes) = serde_json::to_vec(&pkt.0) else {
+                continue;
+            };
+            if send
+                .write_all(&(hdr_bytes.len() as u32).to_be_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if send.write_all(&hdr_bytes).await.is_err() {
+                break;
+            }
+            if send.write_all(&pkt.1).await.is_err() {
+                break;
+            }
         }
         let _ = send.finish();
     }

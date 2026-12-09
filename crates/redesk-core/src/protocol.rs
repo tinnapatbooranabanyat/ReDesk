@@ -80,6 +80,15 @@ impl QualityPreset {
             Self::Ultra => 20_000,
         }
     }
+
+    pub fn jpeg_quality(self) -> u8 {
+        match self {
+            Self::DataSaver => 48,
+            Self::Balanced => 70,
+            Self::High => 84,
+            Self::Ultra => 92,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +216,9 @@ pub enum ControlMessage {
     },
     MonitorList {
         monitors: Vec<MonitorInfo>,
+    },
+    CursorShape {
+        cursor: String,
     },
     Ping {
         sent_ms: u64,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use redesk_capture::display::enumerate_monitors;
 use redesk_core::permissions::PermissionTier;
 use redesk_core::protocol::{InputEvent, MonitorInfo, StreamQualityConfig};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Runtime, State};
 
 use crate::services::session::SessionTelemetryDto;
@@ -87,7 +87,7 @@ pub async fn send_remote_input(
 #[tauri::command]
 pub fn subscribe_video_frames(
     state: State<'_, Arc<AppState>>,
-    channel: Channel<Vec<u8>>,
+    channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     *state.coord.video_channel.lock().expect("video chan lock") = Some(channel);
     Ok(())

@@ -140,7 +140,7 @@ impl VideoEncoderPipeline {
     pub fn encode_frame(&mut self, frame: &CapturedFrame) -> EncodedPacket {
         self.last_frame_instant = Instant::now();
         self.sequence += 1;
-        let is_key = self.force_keyframe || self.sequence % 120 == 1;
+        let is_key = self.force_keyframe || self.sequence == 1;
         self.force_keyframe = false;
 
         let rects = if is_key {
@@ -154,7 +154,8 @@ impl VideoEncoderPipeline {
             normalize_dirty_rects(&frame.dirty_rects, frame.width, frame.height)
         };
 
-        let payload = encode_dirty_tiles(frame.width, frame.height, &frame.rgba_bgra, &rects);
+        let jpeg_q = self.quality.quality_preset.jpeg_quality();
+        let payload = encode_jpeg_tiles(frame.width, frame.height, &frame.rgba_bgra, &rects, jpeg_q);
         let header = VideoFrameHeader {
             sequence: self.sequence,
             timestamp_us: self.start_instant.elapsed().as_micros() as u64,
@@ -189,6 +190,79 @@ fn normalize_dirty_rects(rects: &[DirtyRect], width: u32, height: u32) -> Vec<Di
             height: height as i32,
         });
     }
+    out
+}
+
+/// Compact Dirty-Rect JPEG tile wire format:
+/// [magic: "RDKJ"][tile_count: u16] + per tile: [x: u16, y: u16, w: u16, h: u16, jpeg_len: u32, jpeg_bytes...]
+pub fn encode_jpeg_tiles(
+    frame_w: u32,
+    frame_h: u32,
+    bgra: &[u8],
+    rects: &[DirtyRect],
+    quality: u8,
+) -> Vec<u8> {
+    let mut valid = Vec::with_capacity(rects.len());
+    for r in rects {
+        let x = r.x.clamp(0, frame_w as i32) as u16;
+        let y = r.y.clamp(0, frame_h as i32) as u16;
+        let w = (r.width.min(frame_w as i32 - x as i32)).max(0) as u16;
+        let h = (r.height.min(frame_h as i32 - y as i32)).max(0) as u16;
+        if w > 0 && h > 0 {
+            valid.push((x, y, w, h));
+        }
+    }
+    let count = valid.len().min(u16::MAX as usize) as u16;
+    let mut out = Vec::with_capacity(6 + valid.len() * 4096);
+    out.extend_from_slice(b"RDKJ");
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut tile_scratch = Vec::new();
+    let mut jpeg_buf = Vec::new();
+
+    for (x, y, w, h) in valid.into_iter().take(count as usize) {
+        let src_slice: &[u8] = if x == 0 && w as u32 == frame_w {
+            let start = (y as usize * frame_w as usize) * 4;
+            let end = start + (w as usize * h as usize * 4);
+            if end <= bgra.len() {
+                &bgra[start..end]
+            } else {
+                &[]
+            }
+        } else {
+            tile_scratch.clear();
+            tile_scratch.reserve(w as usize * h as usize * 4);
+            for row in 0..h as usize {
+                let src_y = y as usize + row;
+                let row_start = (src_y * frame_w as usize + x as usize) * 4;
+                let row_end = row_start + (w as usize) * 4;
+                if row_end <= bgra.len() {
+                    tile_scratch.extend_from_slice(&bgra[row_start..row_end]);
+                }
+            }
+            &tile_scratch
+        };
+
+        if src_slice.len() < (w as usize * h as usize * 4) {
+            continue;
+        }
+
+        jpeg_buf.clear();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality.clamp(25, 96));
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+        if encoder
+            .encode(src_slice, w, h, jpeg_encoder::ColorType::Bgra)
+            .is_ok()
+        {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&(jpeg_buf.len() as u32).to_le_bytes());
+            out.extend_from_slice(&jpeg_buf);
+        }
+    }
+
     out
 }
 
@@ -268,5 +342,34 @@ mod tests {
         assert_eq!(u16::from_le_bytes([encoded[12], encoded[13]]), 1); // h
         // RGBA pixel
         assert_eq!(&encoded[14..18], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn jpeg_tile_encoder_writes_valid_rdkj_and_jpeg_markers() {
+        let mut bgra = vec![0u8; 32 * 32 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 200;
+            px[1] = 120;
+            px[2] = 40;
+            px[3] = 255;
+        }
+        let encoded = encode_jpeg_tiles(
+            32,
+            32,
+            &bgra,
+            &[DirtyRect {
+                x: 4,
+                y: 4,
+                width: 16,
+                height: 16,
+            }],
+            75,
+        );
+        assert_eq!(&encoded[0..4], b"RDKJ");
+        assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 1);
+        let jpg_len = u32::from_le_bytes([encoded[14], encoded[15], encoded[16], encoded[17]]) as usize;
+        assert!(jpg_len > 32);
+        assert_eq!(&encoded[18..20], &[0xFF, 0xD8]); // JPEG SOI
+        assert_eq!(&encoded[18 + jpg_len - 2..18 + jpg_len], &[0xFF, 0xD9]); // JPEG EOI
     }
 }
