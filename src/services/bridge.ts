@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
@@ -184,6 +184,22 @@ export const redeskApi = {
     safeInvoke<void>("update_stream_quality", { quality }, () => undefined),
   sendRemoteInput: (input: Record<string, unknown>) =>
     safeInvoke<void>("send_remote_input", { input }, () => undefined),
+  subscribeVideoFrames: async (
+    onPacket: (bytes: Uint8Array) => void,
+  ): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    const channel = new Channel<number[] | Uint8Array | ArrayBuffer>();
+    channel.onmessage = (payload) => {
+      if (payload instanceof Uint8Array) {
+        onPacket(payload);
+      } else if (payload instanceof ArrayBuffer) {
+        onPacket(new Uint8Array(payload));
+      } else if (Array.isArray(payload)) {
+        onPacket(new Uint8Array(payload));
+      }
+    };
+    await invoke("subscribe_video_frames", { channel });
+  },
 
   localListDrives: () =>
     safeInvoke<DriveInfo[]>("local_list_drives", undefined, () => []),

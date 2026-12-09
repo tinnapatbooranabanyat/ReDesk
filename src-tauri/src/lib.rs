@@ -1,33 +1,31 @@
+mod commands;
+mod services;
 mod tray;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use redesk_core::identity::DeviceIdentityDto;
-use redesk_core::permissions::PermissionTier;
 use redesk_core::protocol::DEFAULT_QUIC_PORT;
-use redesk_platform::startup::{get_startup_config, set_startup_config, StartupConfig};
-use redesk_storage::vault::{
-    AppSettingsDto, FavoriteDeviceDto, FavoriteInput, FavoriteUpdateInput, SessionHistoryDto,
-    StoredIdentity, TrustedDeviceDto, Vault,
-};
-use tauri::{Manager, State, WindowEvent};
+use redesk_storage::vault::Vault;
+use tauri::{Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
+use crate::services::session::NetworkCoordinator;
+
 pub struct AppState {
-    pub vault: Arc<Vault>,
-    pub identity: Mutex<StoredIdentity>,
-    pub pairing_code: Mutex<String>,
+    pub coord: Arc<NetworkCoordinator>,
 }
 
 impl AppState {
     pub fn current_pairing_code_sync(&self) -> String {
-        self.pairing_code.lock().expect("pairing lock").clone()
+        self.coord.pairing_code.lock().expect("pairing lock").clone()
     }
 
     pub fn toggle_accept_incoming_sync(&self) -> Result<bool, String> {
-        let mut id = self.identity.lock().expect("id lock");
+        let mut id = self.coord.identity.lock().expect("id lock");
         let next = !id.accept_incoming;
-        self.vault
+        self.coord
+            .vault
             .set_accept_incoming(next)
             .map_err(|e| e.to_string())?;
         id.accept_incoming = next;
@@ -35,166 +33,29 @@ impl AppState {
     }
 
     pub fn device_dto(&self) -> DeviceIdentityDto {
-        let id = self.identity.lock().expect("id lock");
-        let pairing = self.pairing_code.lock().expect("pairing lock").clone();
+        let id = self.coord.identity.lock().expect("id lock");
+        let lan_addresses = self.coord.lan_ips.lock().expect("lan lock").clone();
+        let public_endpoint = self
+            .coord
+            .public_endpoint
+            .lock()
+            .expect("pub lock")
+            .map(|s| s.to_string());
+        let pairing_code = self.coord.pairing_code.lock().expect("pairing lock").clone();
+
         DeviceIdentityDto {
             peer_id: id.peer_id.clone(),
             display_name: id.display_name.clone(),
             fingerprint: id.keypair.fingerprint(),
             public_key_base64: id.keypair.public_key_base64(),
-            quic_port: id.quic_port,
-            lan_addresses: vec!["127.0.0.1".to_string()],
-            public_endpoint: None,
-            pairing_code: pairing,
+            quic_port: self.coord.node.local_addr.port(),
+            lan_addresses,
+            public_endpoint,
+            pairing_code,
             has_access_pin: id.pin_hash.is_some(),
             accept_incoming: id.accept_incoming,
         }
     }
-}
-
-#[tauri::command]
-fn get_device_info(state: State<'_, Arc<AppState>>) -> DeviceIdentityDto {
-    state.device_dto()
-}
-
-#[tauri::command]
-fn set_access_pin(
-    state: State<'_, Arc<AppState>>,
-    pin: Option<String>,
-) -> Result<DeviceIdentityDto, String> {
-    state
-        .vault
-        .set_access_pin(pin.as_deref())
-        .map_err(|e| e.to_string())?;
-    let mut id = state.identity.lock().expect("id lock");
-    let reloaded = state
-        .vault
-        .get_or_create_identity(&id.display_name, id.quic_port)
-        .map_err(|e| e.to_string())?;
-    *id = reloaded;
-    drop(id);
-    Ok(state.device_dto())
-}
-
-#[tauri::command]
-fn set_accept_incoming(state: State<'_, Arc<AppState>>, accept: bool) -> Result<(), String> {
-    state
-        .vault
-        .set_accept_incoming(accept)
-        .map_err(|e| e.to_string())?;
-    state.identity.lock().expect("id lock").accept_incoming = accept;
-    Ok(())
-}
-
-#[tauri::command]
-fn list_favorites(state: State<'_, Arc<AppState>>) -> Result<Vec<FavoriteDeviceDto>, String> {
-    state.vault.list_favorites().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn pin_favorite(
-    state: State<'_, Arc<AppState>>,
-    payload: FavoriteInput,
-) -> Result<FavoriteDeviceDto, String> {
-    state.vault.pin_favorite(payload).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn update_favorite(
-    state: State<'_, Arc<AppState>>,
-    payload: FavoriteUpdateInput,
-) -> Result<FavoriteDeviceDto, String> {
-    state
-        .vault
-        .update_favorite(payload)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn unpin_favorite(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    state.vault.unpin_favorite(&id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_trusted_devices(state: State<'_, Arc<AppState>>) -> Result<Vec<TrustedDeviceDto>, String> {
-    state
-        .vault
-        .list_trusted_devices()
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn update_trusted_device_tier(
-    state: State<'_, Arc<AppState>>,
-    peer_id: String,
-    permission_tier: PermissionTier,
-) -> Result<(), String> {
-    state
-        .vault
-        .update_trusted_device_tier(&peer_id, permission_tier)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn revoke_trusted_device(state: State<'_, Arc<AppState>>, peer_id: String) -> Result<(), String> {
-    state
-        .vault
-        .revoke_trusted_device(&peer_id)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_session_history(
-    state: State<'_, Arc<AppState>>,
-) -> Result<Vec<SessionHistoryDto>, String> {
-    state
-        .vault
-        .list_session_history(50)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn clear_session_history(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    state
-        .vault
-        .clear_session_history()
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn get_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettingsDto, String> {
-    let mut settings = state.vault.get_settings().map_err(|e| e.to_string())?;
-    if let Ok(startup) = get_startup_config() {
-        settings.startup = startup;
-    }
-    Ok(settings)
-}
-
-#[tauri::command]
-fn save_settings(
-    state: State<'_, Arc<AppState>>,
-    settings: AppSettingsDto,
-) -> Result<(), String> {
-    let _ = set_startup_config(settings.startup.enabled, settings.startup.start_minimized);
-    state
-        .vault
-        .save_settings(&settings)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn get_startup_status() -> Result<StartupConfig, String> {
-    get_startup_config().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn set_startup_status(enabled: bool, start_minimized: bool) -> Result<StartupConfig, String> {
-    set_startup_config(enabled, start_minimized).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn get_system_theme() -> bool {
-    redesk_platform::theme::is_windows_dark_theme()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -221,11 +82,8 @@ pub fn run() {
                 .get_or_create_identity(&host_name, DEFAULT_QUIC_PORT)
                 .expect("load device identity");
 
-            let state = Arc::new(AppState {
-                vault: Arc::clone(&vault),
-                identity: Mutex::new(stored),
-                pairing_code: Mutex::new("RDK1-INITIALIZING".to_string()),
-            });
+            let coord = NetworkCoordinator::initialize(app.handle().clone(), vault, stored);
+            let state = Arc::new(AppState { coord });
 
             app.manage(Arc::clone(&state));
             tray::setup_tray(app.handle(), Arc::clone(&state))?;
@@ -241,6 +99,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Arc<AppState>>();
                 let minimize_to_tray = state
+                    .coord
                     .vault
                     .get_settings()
                     .map(|s| s.minimize_to_tray_on_close)
@@ -252,23 +111,42 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_device_info,
-            set_access_pin,
-            set_accept_incoming,
-            list_favorites,
-            pin_favorite,
-            update_favorite,
-            unpin_favorite,
-            list_trusted_devices,
-            update_trusted_device_tier,
-            revoke_trusted_device,
-            list_session_history,
-            clear_session_history,
-            get_settings,
-            save_settings,
-            get_startup_status,
-            set_startup_status,
-            get_system_theme,
+            commands::device::get_device_info,
+            commands::device::refresh_pairing_code,
+            commands::device::set_access_pin,
+            commands::device::set_accept_incoming,
+            commands::device::list_lan_peers,
+            commands::favorites::list_favorites,
+            commands::favorites::pin_favorite,
+            commands::favorites::update_favorite,
+            commands::favorites::unpin_favorite,
+            commands::session::connect_peer,
+            commands::session::disconnect_session,
+            commands::session::get_active_session,
+            commands::session::respond_incoming_request,
+            commands::session::list_host_monitors,
+            commands::session::update_stream_quality,
+            commands::session::send_remote_input,
+            commands::session::subscribe_video_frames,
+            commands::files::local_list_drives,
+            commands::files::local_list_dir,
+            commands::files::local_create_dir,
+            commands::files::remote_list_drives,
+            commands::files::remote_list_dir,
+            commands::files::remote_create_dir,
+            commands::files::start_file_upload,
+            commands::files::start_file_download,
+            commands::files::cancel_file_transfer,
+            commands::settings::get_settings,
+            commands::settings::save_settings,
+            commands::settings::get_startup_status,
+            commands::settings::set_startup_status,
+            commands::settings::get_system_theme,
+            commands::settings::list_trusted_devices,
+            commands::settings::update_trusted_device_tier,
+            commands::settings::revoke_trusted_device,
+            commands::settings::list_session_history,
+            commands::settings::clear_session_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ReDesk");
