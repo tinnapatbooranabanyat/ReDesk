@@ -18,6 +18,7 @@ redesk-storage = { path = "../crates/redesk-storage" }
 redesk-net = { path = "../crates/redesk-net" }
 redesk-capture = { path = "../crates/redesk-capture" }
 chrono.workspace = true
+quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }

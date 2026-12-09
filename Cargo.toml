@@ -13,10 +13,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 authors = ["Tinnapat Booranabanyat <66160305@go.buu.ac.th>"]
-license = "MIT"
 
 [workspace.dependencies]
-anyhow = "1"
 argon2 = "0.5"
 base64 = "0.22"
 blake3 = "1"
@@ -38,7 +36,6 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-webrtc-util = "0.10"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

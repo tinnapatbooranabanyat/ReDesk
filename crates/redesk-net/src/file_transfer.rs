@@ -200,6 +200,7 @@ pub async fn handle_host_file_stream(
             },
         )
         .await;
+        let _ = send.finish();
         return Err(FileTransferError::PermissionDenied(err.to_string()));
     }
 
@@ -266,6 +267,7 @@ pub async fn handle_host_file_stream(
                         },
                     )
                     .await;
+                    let _ = send.finish();
                     return Err(e);
                 }
             }
@@ -596,6 +598,7 @@ mod tests {
         let port = host_node.local_addr.port();
         let client_node = QuicNode::bind_port(0).unwrap();
 
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
             let inc = host_node.endpoint.accept().await.unwrap();
             let conn = inc.await.unwrap();
@@ -606,6 +609,7 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let _ = done_rx.await;
         });
 
         let (conn, _) = dial_peer(&client_node, &format!("127.0.0.1:{}", port))
@@ -640,6 +644,7 @@ mod tests {
         assert!(dl_res.blake3_verified);
         assert_eq!(std::fs::read(dl_dir.join("bundle.bin")).unwrap(), payload);
 
+        let _ = done_tx.send(());
         server_task.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -650,12 +655,14 @@ mod tests {
         let port = host_node.local_addr.port();
         let client_node = QuicNode::bind_port(0).unwrap();
 
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
             let inc = host_node.endpoint.accept().await.unwrap();
             let conn = inc.await.unwrap();
             let (s, r) = conn.accept_bi().await.unwrap();
             let res = handle_host_file_stream(s, r, PermissionTier::ControlOnly).await;
             assert!(matches!(res, Err(FileTransferError::PermissionDenied(_))));
+            let _ = done_rx.await;
         });
 
         let (conn, _) = dial_peer(&client_node, &format!("127.0.0.1:{}", port))
@@ -663,6 +670,7 @@ mod tests {
             .unwrap();
         let err = client_list_drives(&conn).await.unwrap_err();
         assert!(matches!(err, FileTransferError::Remote(_)));
+        let _ = done_tx.send(());
         server_task.await.unwrap();
     }
 }

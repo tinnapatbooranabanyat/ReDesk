@@ -133,7 +133,7 @@ impl DxgiDuplicator {
                 return Err(CaptureError::Frame(err.to_string()));
             }
 
-            let guard = FrameReleaseGuard(&self.duplication);
+            let guard = FrameReleaseGuard(self.duplication.clone());
 
             if frame_info.AccumulatedFrames == 0 && frame_info.TotalMetadataBufferSize == 0 {
                 drop(guard);
@@ -297,9 +297,9 @@ impl DxgiDuplicator {
     }
 }
 
-struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+struct FrameReleaseGuard(IDXGIOutputDuplication);
 
-impl Drop for FrameReleaseGuard<'_> {
+impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.ReleaseFrame();

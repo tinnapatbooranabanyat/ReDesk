@@ -8,5 +8,4 @@ authors.workspace = true
 redesk-core = { path = "../redesk-core" }
 serde.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 windows.workspace = true

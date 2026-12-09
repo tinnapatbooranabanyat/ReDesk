@@ -294,6 +294,7 @@ mod tests {
         let client_kp = LocalKeypair::generate();
         let client_node = crate::transport::QuicNode::bind_port(0).expect("bind client");
 
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let host_id_clone = host_id.clone();
         let server_task = tokio::spawn(async move {
             let incoming = host_node.endpoint.accept().await.expect("incoming");
@@ -325,6 +326,7 @@ mod tests {
                 .expect("query")
                 .expect("trusted saved");
             assert_eq!(saved.permission_tier, PermissionTier::ViewAndFileOnly);
+            let _ = done_rx.await;
         });
 
         let target = format!("127.0.0.1:{}", host_addr.port());
@@ -343,6 +345,7 @@ mod tests {
 
         assert_eq!(ok.granted_tier, PermissionTier::ViewAndFileOnly);
         assert_eq!(ok.host_peer_id, host_id.peer_id);
+        let _ = done_tx.send(());
         server_task.await.expect("server join");
     }
 }

@@ -10,8 +10,8 @@ use redesk_capture::encoder::VideoEncoderPipeline;
 use redesk_capture::input::InputInjector;
 use redesk_core::permissions::PermissionTier;
 use redesk_core::protocol::{
-    ControlMessage, EncoderBackend, InputEvent, MonitorInfo, ResolutionScale, StreamQualityConfig,
-    VideoFrameHeader, DEFAULT_QUIC_PORT,
+    ControlMessage, EncoderBackend, InputEvent, MonitorInfo, StreamQualityConfig, VideoFrameHeader,
+    DEFAULT_QUIC_PORT,
 };
 use redesk_net::auth::{
     handle_host_handshake, perform_client_handshake, HostApprovalOutcome,
@@ -24,7 +24,7 @@ use redesk_net::file_transfer::{
 };
 use redesk_net::stun::{gather_lan_ips, generate_pairing_code, query_stun_on_socket};
 use redesk_net::transport::{
-    recv_json_frame, send_json_frame, QuicNode, PRIORITY_CONTROL, PRIORITY_INPUT, PRIORITY_VIDEO,
+    recv_json_frame, send_json_frame, QuicNode, PRIORITY_INPUT, PRIORITY_VIDEO,
 };
 use redesk_storage::vault::{StoredIdentity, Vault};
 use serde::{Deserialize, Serialize};
@@ -316,10 +316,10 @@ impl NetworkCoordinator {
         let quality_rx_input = quality_tx.subscribe();
         tauri::async_runtime::spawn(async move {
             while !cancel_input.is_cancelled() {
-                let Ok(mut recv) = tokio::select! {
+                let Ok(mut recv) = tokio::select! (
                     _ = cancel_input.cancelled() => break,
                     res = input_conn.accept_uni() => res,
-                } else {
+                ) else {
                     break;
                 };
                 if let Ok(ev) = recv_json_frame::<InputEvent>(&mut recv).await {
@@ -340,10 +340,10 @@ impl NetworkCoordinator {
         let cancel_files = session_cancel.clone();
         tauri::async_runtime::spawn(async move {
             while !cancel_files.is_cancelled() {
-                let Ok((send, recv)) = tokio::select! {
+                let Ok((send, recv)) = tokio::select! (
                     _ = cancel_files.cancelled() => break,
                     res = file_conn.accept_bi() => res,
-                } else {
+                ) else {
                     break;
                 };
                 tauri::async_runtime::spawn(async move {
@@ -499,10 +499,10 @@ impl NetworkCoordinator {
             let mut window_start = Instant::now();
 
             while !cancel_vid.is_cancelled() {
-                let Ok(mut recv) = tokio::select! {
+                let Ok(mut recv) = tokio::select! (
                     _ = cancel_vid.cancelled() => break,
                     res = video_conn.accept_uni() => res,
-                } else {
+                ) else {
                     break;
                 };
 
@@ -947,12 +947,4 @@ async fn run_host_video_stream(
     }
 
     let _ = cap_handle.await;
-}
-
-pub fn scale_hint_for_resolution(scale: ResolutionScale) -> &'static str {
-    match scale {
-        ResolutionScale::Scale100 => "100%",
-        ResolutionScale::Scale75 => "75%",
-        ResolutionScale::Scale50 => "50%",
-    }
 }

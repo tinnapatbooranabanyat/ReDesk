@@ -25,6 +25,14 @@ pub struct LocalKeypair {
     signing: SigningKey,
 }
 
+impl std::fmt::Debug for LocalKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalKeypair")
+            .field("fingerprint", &self.fingerprint())
+            .finish()
+    }
+}
+
 impl LocalKeypair {
     pub fn generate() -> Self {
         let mut seed = [0u8; 32];

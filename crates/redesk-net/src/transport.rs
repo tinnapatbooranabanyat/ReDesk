@@ -28,6 +28,7 @@ pub enum TransportError {
 
 pub fn ensure_rustls_provider() {
     CRYPTO_INIT.call_once(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
