@@ -149,33 +149,92 @@ pub fn query_stun_on_socket(
     result
 }
 
-pub fn gather_lan_ips() -> Vec<String> {
-    let mut ips = Vec::new();
-    if let Ok(ifaces) = list_afinet_netifas() {
-        for (_name, ip) in ifaces {
-            if ip.is_loopback() || ip.is_multicast() {
-                continue;
-            }
-            if let IpAddr::V4(v4) = ip {
-                if !v4.is_link_local() {
-                    ips.push(v4.to_string());
-                }
+fn is_virtual_or_vpn_interface(iface_name: &str) -> bool {
+    let lower = iface_name.to_lowercase();
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "warp",
+        "cloudflare",
+        "vethernet",
+        "wsl",
+        "docker",
+        "hyper-v",
+        "virtual",
+        "vmware",
+        "vbox",
+        "tailscale",
+        "zerotier",
+        "hamachi",
+        "wireguard",
+        "nordlynx",
+        "utun",
+        "tun",
+        "loopback",
+    ];
+    VIRTUAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+pub fn rank_lan_ip(iface_name: &str, ip: IpAddr) -> u8 {
+    if is_virtual_or_vpn_interface(iface_name) || ip == IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)) {
+        return 80;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if a == 192 && b == 168 {
+                10
+            } else if a == 10 {
+                15
+            } else if a == 172 && (16..=31).contains(&b) {
+                20
+            } else {
+                30
             }
         }
-        for (_name, ip) in list_afinet_netifas().unwrap_or_default() {
-            if let IpAddr::V6(v6) = ip {
-                if !v6.is_loopback() && !v6.is_unicast_link_local() && !v6.is_multicast() {
-                    ips.push(v6.to_string());
-                }
+        IpAddr::V6(_) => 50,
+    }
+}
+
+pub fn rank_ip_addr_only(ip: IpAddr) -> u8 {
+    rank_lan_ip("", ip)
+}
+
+pub fn prioritize_ip_list(entries: Vec<(String, IpAddr)>) -> Vec<String> {
+    let mut ranked: Vec<(u8, String)> = entries
+        .into_iter()
+        .filter(|(_name, ip)| {
+            if ip.is_loopback() || ip.is_multicast() {
+                return false;
             }
+            match ip {
+                IpAddr::V4(v4) => !v4.is_link_local(),
+                IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+            }
+        })
+        .map(|(name, ip)| (rank_lan_ip(&name, ip), ip.to_string()))
+        .collect();
+
+    let has_physical_ipv4 = ranked.iter().any(|(rank, _)| *rank < 40);
+    if has_physical_ipv4 {
+        ranked.retain(|(rank, _)| *rank < 80);
+    }
+
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut ips = Vec::with_capacity(ranked.len());
+    for (_, ip_str) in ranked {
+        if !ips.contains(&ip_str) {
+            ips.push(ip_str);
         }
     }
     if ips.is_empty() {
         ips.push("127.0.0.1".to_string());
     }
-    ips.sort();
-    ips.dedup();
     ips
+}
+
+pub fn gather_lan_ips() -> Vec<String> {
+    let entries = list_afinet_netifas().unwrap_or_default();
+    prioritize_ip_list(entries)
 }
 
 pub fn generate_pairing_code(
@@ -272,5 +331,29 @@ mod tests {
 
         let parsed = parse_binding_response(&resp, &tx_id).expect("parse ipv6");
         assert_eq!(parsed, SocketAddr::new(IpAddr::V6(target_ip), expected_port));
+    }
+
+    #[test]
+    fn physical_lan_ip_ranks_ahead_of_warp_and_vethernet() {
+        let entries = vec![
+            (
+                "CloudflareWARP".to_string(),
+                IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)),
+            ),
+            (
+                "vEthernet (Default Switch)".to_string(),
+                IpAddr::V4(Ipv4Addr::new(172, 25, 160, 1)),
+            ),
+            (
+                "Ethernet".to_string(),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 0, 38)),
+            ),
+            (
+                "WiFi".to_string(),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 0, 53)),
+            ),
+        ];
+        let sorted = prioritize_ip_list(entries);
+        assert_eq!(sorted, vec!["192.168.0.38", "192.168.0.53"]);
     }
 }

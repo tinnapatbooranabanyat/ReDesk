@@ -83,11 +83,15 @@ impl LanDiscoveryService {
                                 .get_property_val_str("fp")
                                 .unwrap_or_default()
                                 .to_string();
-                            let addresses: Vec<String> = info
+                            let mut addr_pairs: Vec<(u8, String)> = info
                                 .get_addresses()
                                 .iter()
-                                .map(|ip| ip.to_string())
+                                .copied()
+                                .map(|ip| (crate::stun::rank_ip_addr_only(ip), ip.to_string()))
                                 .collect();
+                            addr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                            let addresses: Vec<String> =
+                                addr_pairs.into_iter().map(|(_, s)| s).collect();
                             if addresses.is_empty() {
                                 continue;
                             }
